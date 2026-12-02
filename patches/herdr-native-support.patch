@@ -1,0 +1,279 @@
+diff -r a/lib/types/dsh-adapter/plugin.js b/lib/types/dsh-adapter/plugin.js
+--- a/lib/types/dsh-adapter/plugin.js	2026-12-02 08:42:11.738004000 +0800
++++ b/lib/types/dsh-adapter/plugin.js	2026-12-02 08:42:11.743029000 +0800
+@@ -765,6 +765,14 @@
+      * with the Windows method resolved first (`auto` picks the toast there, D2).
+      */
+     const announceTaskCompletion = (preview, backendId) => {
++        // Under Herdr the terminal path below never reaches the user, and the
++        // focus state stays unknown (counted as focused), so Herdr announces it.
++        if (herdr !== undefined) {
++            if (notificationSettings.condition !== 'off') {
++                void herdr.notify(t('task-complete-notification'), preview ?? '', notificationSettings.condition === 'always');
++            }
++            return;
++        }
+         if (!notificationAlertsEnabled(notificationSettings, process.stdout.isTTY === true, getTerminalFocused()))
+             return;
+         const title = t('task-complete-notification');
+@@ -791,7 +799,7 @@
+      * dispatch time when the switch turned off, the session is no longer the
+      * attached one, or the interruption was answered in the meantime.
+      */
+-    const announceInterruption = createInterruptionAnnouncer({
++    const announceInterruptionInTerminal = createInterruptionAnnouncer({
+         notifier: taskNotifier,
+         settings: () => notificationSettings,
+         alertsEnabled: () => notificationAlertsEnabled(notificationSettings, process.stdout.isTTY === true, getTerminalFocused()),
+@@ -802,6 +810,25 @@
+         toast: showWindowsToast,
+         jumpback: jumpBack,
+     });
++    // Under Herdr the terminal path never reaches the user (see announceTaskCompletion),
++    // so a waiting approval, question or plan review is announced through Herdr; the
++    // same off/session/still-waiting rechecks apply once its pane lookup returns.
++    const announceInterruption = (title, message, backendId, options) => {
++        if (herdr === undefined) {
++            announceInterruptionInTerminal(title, message, backendId, options);
++            return;
++        }
++        if (notificationSettings.condition === 'off')
++            return;
++        const announcedSessionId = rawChannel.sessionRef.sessionId;
++        void herdr.notify(title, message, notificationSettings.condition === 'always', () => notificationDispatchAllowed({
++            ownerCurrent: channelOwnerCurrent(rawChannel),
++            condition: notificationSettings.condition,
++            announcedSessionId,
++            currentSessionId: rawChannel.sessionRef.sessionId,
++            stillWaiting: options?.stillWaiting,
++        }));
++    };
+     /**
+      * Announce a pending approval: the shared interruption seam with the
+      * session/tool/reason body (`approvalNotificationMessage`). Called once per
+diff -r a/lib/types/herdr.d.ts b/lib/types/herdr.d.ts
+--- a/lib/types/herdr.d.ts	2026-12-02 08:42:33.296434000 +0800
++++ b/lib/types/herdr.d.ts	2026-12-02 08:42:11.739418000 +0800
+@@ -1,6 +1,14 @@
+ import { type ExecFileNoThrowResult } from './utils/execFileNoThrow.js';
+ interface HerdrChannel {
+     readonly working: boolean;
++    readonly sessionTitle?: string;
++    readonly sessionRef?: {
++        readonly backendId: string;
++        readonly sessionId: string;
++    };
++    readonly rows?: readonly {
++        readonly kind: string;
++    }[];
+     subscribe(listener: () => void): () => void;
+ }
+ interface BlockingStore {
+@@ -10,6 +18,7 @@
+ type RunCommand = (file: string, args: readonly string[]) => Promise<ExecFileNoThrowResult>;
+ export interface HerdrIntegration {
+     settled(): Promise<void>;
++    notify(title: string, body: string, always: boolean, stillWanted?: () => boolean): Promise<void>;
+     dispose(): Promise<void>;
+ }
+ export interface HerdrIntegrationOptions {
+diff -r a/lib/types/herdr.js b/lib/types/herdr.js
+--- a/lib/types/herdr.js	2026-12-02 08:42:11.736980000 +0800
++++ b/lib/types/herdr.js	2026-12-02 08:42:11.738569000 +0800
+@@ -2,6 +2,21 @@
+ const REPORT_TIMEOUT_MS = 2000;
+ const RELEASE_TIMEOUT_MS = 500;
+ const RETRY_DELAYS_MS = [100, 250, 500, 1000];
++const SOURCE = 'custom:dsh-tui';
++const AGENT = 'dsh-tui';
++const TITLE_MAX_CHARS = 80;
++/** Command Herdr runs to reopen this session after a Herdr restart. */
++function resumeCommand(backendId, sessionId) {
++    return backendId === 'dsh'
++        ? ['dst', '--resume', sessionId]
++        : ['dst', '--backend', backendId, '--resume', sessionId];
++}
++function normalizeTitle(raw) {
++    if (typeof raw !== 'string')
++        return '';
++    const flat = raw.replace(/\s+/g, ' ').trim();
++    return flat.length > TITLE_MAX_CHARS ? `${flat.slice(0, TITLE_MAX_CHARS - 1)}\u2026` : flat;
++}
+ function withTimeout(promise, timeoutMs) {
+     return new Promise(resolve => {
+         const timer = setTimeout(() => resolve(undefined), timeoutMs);
+@@ -14,6 +29,12 @@
+         });
+     });
+ }
++/** Put `--seq N` before the `--` separator, where Herdr still parses options. */
++function insertSeq(args, seq) {
++    const sep = args.indexOf('--');
++    const at = sep === -1 ? args.length : sep;
++    return [...args.slice(0, at), '--seq', seq, ...args.slice(at)];
++}
+ /** Report this TUI's lifecycle to the owning Herdr pane when Herdr launches it. */
+ export function attachHerdrIntegration(options) {
+     const env = options.env ?? process.env;
+@@ -40,7 +61,7 @@
+         sequence = clock > sequence ? clock : sequence + 1;
+         return String(sequence);
+     };
+-    let lastConfirmedReport = '';
++    const confirmed = { state: '', session: '', title: '' };
+     let disposed = false;
+     let running = false;
+     let wakeDelay;
+@@ -49,6 +70,57 @@
+         const blocked = options.questions.getSnapshot() !== null || options.approvals.getSnapshot() !== null;
+         return { state: blocked ? 'blocked' : options.channel.working ? 'working' : 'idle', blocked };
+     };
++    /** A session is resumable once its first user message exists (an empty session is never persisted). */
++    const computeSession = () => {
++        const { channel } = options;
++        const id = channel.sessionRef?.sessionId;
++        const backendId = channel.sessionRef?.backendId;
++        if (!id || !backendId || !Array.isArray(channel.rows) || !channel.rows.some(row => row.kind === 'user'))
++            return undefined;
++        return { id, backendId, key: `${backendId}:${id}` };
++    };
++    /** The first report that differs from what Herdr last confirmed, or undefined when in sync. */
++    const nextJob = () => {
++        const { state, blocked } = computeState();
++        if (state !== confirmed.state) {
++            return {
++                key: 'state',
++                value: state,
++                args: [
++                    'pane', 'report-agent', paneId,
++                    '--source', SOURCE, '--agent', AGENT, '--state', state,
++                    ...(blocked ? ['--message', 'Waiting for user input'] : []),
++                ],
++            };
++        }
++        // Session and metadata calls need the agent registered by the state report above.
++        const session = computeSession();
++        if (session !== undefined && session.key !== confirmed.session) {
++            return {
++                key: 'session',
++                value: session.key,
++                args: [
++                    'pane', 'report-agent-session', paneId,
++                    '--source', SOURCE, '--agent', AGENT,
++                    '--agent-session-id', session.id,
++                    '--', ...resumeCommand(session.backendId, session.id),
++                ],
++            };
++        }
++        const title = normalizeTitle(options.channel.sessionTitle);
++        if (title !== confirmed.title) {
++            return {
++                key: 'title',
++                value: title,
++                args: [
++                    'pane', 'report-metadata', paneId,
++                    '--source', SOURCE, '--agent', AGENT,
++                    ...(title === '' ? ['--clear-title'] : ['--title', title]),
++                ],
++            };
++        }
++        return undefined;
++    };
+     const waitForRetry = (delayMs) => new Promise(resolve => {
+         const timer = setTimeout(() => {
+             wakeDelay = undefined;
+@@ -61,31 +133,25 @@
+         };
+     });
+     const processQueue = async () => {
+-        let failedState = '';
++        let failedJob = '';
+         let attempts = 0;
+         try {
+             while (!disposed) {
+-                const { state, blocked } = computeState();
+-                if (state === lastConfirmedReport)
++                const job = nextJob();
++                if (job === undefined)
+                     break;
+-                if (state !== failedState) {
+-                    failedState = state;
++                const jobId = `${job.key}\0${job.value}`;
++                if (jobId !== failedJob) {
++                    failedJob = jobId;
+                     attempts = 0;
+                 }
+                 attempts += 1;
+-                const result = await withTimeout(runSafely([
+-                    'pane', 'report-agent', paneId,
+-                    '--source', 'custom:dsh-tui',
+-                    '--agent', 'dsh-tui',
+-                    '--state', state,
+-                    ...(blocked ? ['--message', 'Waiting for user input'] : []),
+-                    '--seq', nextSequence(),
+-                ]), reportTimeoutMs);
++                const result = await withTimeout(runSafely([...insertSeq(job.args, nextSequence())]), reportTimeoutMs);
+                 if (disposed)
+                     break;
+                 if (result?.code === 0) {
+-                    lastConfirmedReport = state;
+-                    failedState = '';
++                    confirmed[job.key] = job.value;
++                    failedJob = '';
+                     attempts = 0;
+                     continue;
+                 }
+@@ -105,7 +171,7 @@
+             wakeDelay?.();
+             return;
+         }
+-        if (computeState().state === lastConfirmedReport)
++        if (nextJob() === undefined)
+             return;
+         running = true;
+         settledPromise = processQueue();
+@@ -119,6 +185,33 @@
+     let disposePromise;
+     return {
+         settled: () => settledPromise,
++        /**
++         * Show a Herdr toast and sound for a finished task unless this pane is the
++         * one Herdr has focused. Herdr cannot see the OSC notifications the
++         * terminal path writes (and focus reporting is unknown inside its pty), so
++         * this is the only completion alert that reaches the user under Herdr.
++         */
++        notify: async (title, body, always, stillWanted) => {
++            if (disposed)
++                return;
++            if (!always) {
++                const pane = await withTimeout(runSafely(['pane', 'get', paneId]), reportTimeoutMs);
++                try {
++                    if (JSON.parse(pane?.stdout ?? '').result?.pane?.focused === true)
++                        return;
++                }
++                catch {
++                    // Unreadable pane state: alert rather than swallow the completion.
++                }
++            }
++            if (stillWanted !== undefined && !stillWanted())
++                return;
++            await withTimeout(runSafely([
++                'notification', 'show', title,
++                ...(body === '' ? [] : ['--body', body]),
++                '--sound', 'done',
++            ]), reportTimeoutMs);
++        },
+         dispose: () => {
+             if (disposePromise !== undefined)
+                 return disposePromise;
+@@ -128,8 +221,8 @@
+                 unsubscribe();
+             const release = runSafely([
+                 'pane', 'release-agent', paneId,
+-                '--source', 'custom:dsh-tui',
+-                '--agent', 'dsh-tui',
++                '--source', SOURCE,
++                '--agent', AGENT,
+                 '--seq', nextSequence(),
+             ]);
+             disposePromise = withTimeout(release, releaseTimeoutMs).then(() => undefined);
